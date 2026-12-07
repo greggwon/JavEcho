@@ -12,14 +12,14 @@ import org.wonderly.ham.echolink.LinkEvent.LinkMode;
 import org.wonderly.ham.echolink.audio.*;
 
 class MicIO implements Runnable {
-	boolean done;
-	TargetDataLine spkline;
-	boolean cancelled;
-	Queue outqueue = new Queue();
-	boolean vox;
-	ConnectionManager mgr;
-	Parameters prm;
-	AudioEventHandler aeh;
+	volatile boolean done;
+	volatile TargetDataLine spkline;
+	volatile boolean cancelled;
+	final Queue outqueue = new Queue();
+	volatile boolean vox;
+	final ConnectionManager mgr;
+	final Parameters prm;
+	final AudioEventHandler aeh;
 	Logger log = Logger.getLogger("org.wonderly.ham.echolink.mic");
 	Logger proglog = Logger.getLogger("org.wonderly.ham.echolink.progress");
 	
@@ -241,10 +241,10 @@ class MicIO implements Runnable {
 		}
 	}
 
-	private TimerTask tsk = null;
-	private long ptttime;
-	private LinkEventListener lel;
-	private boolean pttActive;
+	private volatile TimerTask tsk = null;
+	private volatile long ptttime;
+	private volatile LinkEventListener lel;
+	private volatile boolean pttActive;
 	
 	/**
 	 *  Setup the PTT timeout timer based on how the station
@@ -324,7 +324,7 @@ class MicIO implements Runnable {
 		return le;
 	}
 				
-	private AudioSender aSend;
+	private volatile AudioSender aSend;
 	public void run() {
 		log.info("MicIO running");
 		setup();
@@ -371,12 +371,12 @@ class MicIO implements Runnable {
 	 */
 	private static class AudioSender implements Runnable {
 		Logger log = Logger.getLogger("org.wonderly.ham.echolink.audio");
-		boolean done;
-		Queue outqueue;
-		Parameters prm;
-		ConnectionManager mgr;
-		private AudioEventHandler aeh;
-		private boolean haveNet;
+		volatile boolean done;
+		final Queue outqueue;
+		final Parameters prm;
+		final ConnectionManager mgr;
+		private final AudioEventHandler aeh;
+		private volatile boolean haveNet;
 		
 		public void setNetActive( boolean how ) {
 			if( haveNet != how ) {

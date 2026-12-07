@@ -8,7 +8,6 @@ import java.util.logging.Logger;
 
 import org.wonderly.ham.echolink.LinkEvent.LinkMode;
 
-import sun.rmi.runtime.Log;
 
 import java.text.*;
 
@@ -16,27 +15,28 @@ import java.text.*;
  *  This class encompasses a Connection to another remote station.
  */
 public class Connection extends TimerTask implements MulticastServer,TimedConnectionHost {
-	private InetSocketAddress statusAddr;
-	private InetSocketAddress voiceAddr;
-	private Javecho je;
-	private String addr;
-	private Parameters pr;
-	private RTPacket rtpk;
-	private RTPacket byepk;
-	private int sdesLen, byeLen;
-	private byte[]sdesPacket;
-	private byte[]byePacket;
-	private boolean heard;
-	private int heardCnt = 0;
-	private long accIdle;
-	private String name;
-	private ConnectionManager mgr;
-	private int timeIntv = 8000;
-	private boolean connPend;
-	private int data, ctrl;
-	private boolean trans;
-	private boolean discPend;
-	private MulticastSocket multi;
+	private final InetSocketAddress statusAddr;
+	private final InetSocketAddress voiceAddr;
+	private final Javecho je;
+	private final String addr;
+	private final Parameters pr;
+	private final RTPacket rtpk;
+	private final RTPacket byepk;
+	private volatile int sdesLen;
+	private final int byeLen;
+	private volatile byte[]sdesPacket;
+	private final byte[]byePacket;
+	private volatile boolean heard;
+	private volatile int heardCnt = 0;
+	private volatile long accIdle;
+	private final String name;
+	private final ConnectionManager mgr;
+	private final int timeIntv = 8000;
+	private volatile boolean connPend;
+	private final int data, ctrl;
+	private volatile boolean trans;
+	private volatile boolean discPend;
+	private volatile MulticastSocket multi;
 	private static final Logger log = Logger.getLogger( Connection.class.getName() );
 
 	public void setMulticastSocket( MulticastSocket sock ) {
@@ -128,7 +128,7 @@ public class Connection extends TimerTask implements MulticastServer,TimedConnec
 		je.sendEvent( le );
 	}
 	public void sendInfo( byte[]arr ) throws IOException {
-		mgr.ep.sendData( arr, voiceAddr );
+		mgr.ep.sendChatData( arr, voiceAddr );
 		LinkEvent<Number> le = new LinkEvent<Number>( arr, true, LinkMode.INFO_EVENT, mgr.seq );
 		je.sendEvent( le );
 	}

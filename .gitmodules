@@ -1,0 +1,6 @@
+[submodule "Packer"]
+	path = Packer
+	url = https://github.com/greggwon/Packer.git
+[submodule "SwingUtil"]
+	path = SwingUtil
+	url = https://github.com/greggwon/SwingUtil.git

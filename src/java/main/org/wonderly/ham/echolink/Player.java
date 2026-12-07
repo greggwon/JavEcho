@@ -12,14 +12,14 @@ import java.util.Timer;
 import javax.swing.*;
 
 class Player implements Runnable {
-	Queue bufs;
-	String addr;
-	boolean done;
-	SourceDataLine line;
-	ConnectionManager mgr;
+	final Queue bufs;
+	final String addr;
+	volatile boolean done;
+	volatile SourceDataLine line;
+	final ConnectionManager mgr;
 	int maxAvail;
-	Parameters prm;
-	boolean vox;
+	final Parameters prm;
+	final boolean vox;
 	Logger log = Logger.getLogger("org.wonderly.ham.echolink.playback");
 	
 	private void progress( String str ) {
@@ -103,8 +103,8 @@ class Player implements Runnable {
 		timer = new Timer();
 	}
 
-	boolean started = false;
-	Timer timer;
+	volatile boolean started = false;
+	volatile Timer timer;
 	class AvgEntry {
 		long time;
 		long val;
@@ -118,9 +118,9 @@ class Player implements Runnable {
 	}
 
 	class AverageRenderer extends TimerTask {
-		AvgEntry head;
+		volatile AvgEntry head;
 		AvgEntry tail;
-		boolean done;
+		volatile boolean done;
 		
 		public synchronized void enqueue( AvgEntry ent ) {
 			if( tail == null ) {

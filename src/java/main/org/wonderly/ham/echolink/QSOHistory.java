@@ -10,7 +10,7 @@ public class QSOHistory extends JDialog {
 	Vector<HistoryEntry> hist;
 	JList list;
 	JFrame par;
-	boolean dirty;
+	volatile boolean dirty;
 	
 	public boolean isDirty() {
 		return dirty;

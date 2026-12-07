@@ -1,2 +1,6 @@
 bin/
 *.class
+build/
+.metadata/
+RemoteSystemsTempFiles/
+.DS_Store

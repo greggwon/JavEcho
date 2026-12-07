@@ -25,11 +25,11 @@ import org.wonderly.ham.echolink.audio.AudioEventHandler;
  *  @see Javecho
  */
 public class ConnectionManager implements AudioEventHandler {        
-	Javecho je;
+	final Javecho je;
 	private Logger log = Logger.getLogger( "org.wonderly.ham.echolink.conn" );
 //	private TargetDataLine micline;
-	private Parameters prm;
-	private Vector<Connection> conns = new Vector<Connection>();
+	private final Parameters prm;
+	private final Vector<Connection> conns = new Vector<Connection>();
 //	private  static final int VOICE_PORT = 5198;
 //	private  static final int STATUS_PORT = 5199;
 	public static final int VOICE_TYPE = 1;
@@ -37,9 +37,9 @@ public class ConnectionManager implements AudioEventHandler {
 	public static final int INFO_TYPE = 3;
 	volatile boolean vox;
 	volatile int seq = 0;
-	EventPackets ep;
-	Timer timer = new Timer();
-	private Vector<AudioEventListener> audLis = new Vector<AudioEventListener>();
+	volatile EventPackets ep;
+	final Timer timer = new Timer();
+	private final Vector<AudioEventListener> audLis = new Vector<AudioEventListener>();
 	
 	public String toString() {
 		return "ConnectionManager";
@@ -237,6 +237,7 @@ public class ConnectionManager implements AudioEventHandler {
 				log.log(Level.SEVERE, ex.toString(), ex);
 				// If it did not get removed, remove it
 				conns.removeElement(c);
+				je.checkConnections();
 			}   
 		}
 		if( prm.isUserMode() == false && mic != null )
@@ -245,7 +246,7 @@ public class ConnectionManager implements AudioEventHandler {
 		return true;
 	}
 	
-	private boolean conf;
+	private volatile boolean conf;
 	public boolean inConference() {
 		return conf;
 	}
@@ -373,6 +374,7 @@ public class ConnectionManager implements AudioEventHandler {
 		c.connect();
 		if( conns.contains(c) == false )
 			conns.addElement(c);
+		je.checkConnections();
 	}
 
 	void shutdownStream( Connection c ) throws IOException {
@@ -383,9 +385,10 @@ public class ConnectionManager implements AudioEventHandler {
 		c.disconnect();
 		if( conns.size() == 0 )
 			receive();
+		je.checkConnections();
 	}
  
-	private MicIO mic;
+	private volatile MicIO mic;
     void shutDown(Throwable message) {
     	log.info("ShutDown mic with message: "+message );
         if( message != null) {
@@ -492,8 +495,8 @@ public class ConnectionManager implements AudioEventHandler {
 	void playAudio( byte[]data, int len ) {
 	}
 
-	boolean rxd;
-	Object rxlock = new Object();
+	volatile boolean rxd;
+	final Object rxlock = new Object();
 	
 	/**
 	 *  Signal that we are now receiving data from the
@@ -593,10 +596,10 @@ public class ConnectionManager implements AudioEventHandler {
 	
 	AudioEntry head;
 	AudioEntry tail;
-	Player pl;
+	volatile Player pl;
 
 	int lastseq;
-	Queue buffers;
+	volatile Queue buffers;
 	byte[]lastbuf;
 	de.tu_berlin.GSMDecoder g = new de.tu_berlin.GSMDecoder();
 
