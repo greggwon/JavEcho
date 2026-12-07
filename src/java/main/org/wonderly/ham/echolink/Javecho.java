@@ -70,6 +70,8 @@ import java.util.Stack;
 import java.util.TimerTask;
 import java.util.TooManyListenersException;
 import java.util.Vector;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import java.util.prefs.Preferences;
@@ -127,6 +129,8 @@ import javax.swing.SwingUtilities;
 import javax.swing.UIManager;
 import javax.swing.UnsupportedLookAndFeelException;
 import javax.swing.border.TitledBorder;
+import javax.swing.event.ChangeEvent;
+import javax.swing.event.ChangeListener;
 import javax.swing.event.DocumentEvent;
 import javax.swing.event.DocumentListener;
 import javax.swing.event.TreeModelEvent;
@@ -179,11 +183,11 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	private volatile ServerAccess acc;
 	public static final String version = Version.version;
 	/** The station list of all connected stations */
-	private List<Entry> staList;
+	private volatile List<Entry> staList;
 	/** The station list of all friend locations */
 	private List<Entry> frList;
 	/** The trees of various views of the station data */
-	private JTree stations, favorites, lastSelTree, locations;
+	private JTree stations, favorites, locations;
 	/** Tree models for all stations and friends trees */
 	private MyModel trmod, frmod;
 	/** All locations model which includes support for country etc trees */
@@ -197,7 +201,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	/** The tabbed pane of station lists */
 	private JTabbedPane stTabs;
 	/** The connection manager provides access to the control of connections */
-	volatile ConnectionManager ssa;
+	final ConnectionManager ssa;
 	private JLabel last;
 	private JLabel ipaddr;
 	private static JLabel stinfo, oinfo;
@@ -220,18 +224,18 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	/** The TX indicator, a disabled button */
 	private JButton txbut;
 	/** Programatic parameters */
-	static Parameters pr;
+	static volatile Parameters pr;
 	/** The actions supported inside the GUI */
 	private Map<String, Action> actions = new HashMap<String, Action>();
 	public static String oneAddress; // Set this to an IP address for
 										// debugging...
-	private String site = "";
+	private volatile String site = "";
 	/** The connection statistics accumulation and display */
-	private ConnectionStatistics cons;
+	private volatile ConnectionStatistics cons;
 	/** The summary of stations dialog */
-	private StationSummary stsumm;
+	private volatile StationSummary stsumm;
 	/** Listeners for link up/down events */
-	private List<LinkEventListener<?>> listeners;
+	private final List<LinkEventListener<?>> listeners = new CopyOnWriteArrayList<LinkEventListener<?>>();
 	/** Tabbed pane for HTML, debugging and echolink tabs */
 	private JTabbedPane tabs;
 	/** Volume gain control for RX audio */
@@ -250,10 +254,10 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	 * The lines of text returned from the connection event by the echolink
 	 * servers
 	 */
-	private List<Entry> sysmsg = new Vector<Entry>();
+	private volatile List<Entry> sysmsg;
 	/** Implementation of audio tones for event notification */
-	AudioProvider audio;
-	private java.util.Timer timer = new java.util.Timer();
+	private volatile AudioProvider audio;
+	private final java.util.Timer timer = new java.util.Timer();
 	private URL currentURL;
 	/** List of stations we have contacted */
 	private Map<String, String> contacts = new HashMap<String, String>();
@@ -273,9 +277,9 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	 * Manager for making sure we ID the station periodically and don't do it
 	 * repeatedly
 	 */
-	private StationIDManager statid;
+	private volatile StationIDManager statid;
 	/** Control of the station by received PTT tones */
-	private SysopRecvAvailControl sysopPtt;
+	private volatile SysopRecvAvailControl sysopPtt;
 
 	/** Various labels of status text and progress indication */
 	private JLabel rxstat;
@@ -343,8 +347,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	 * Add a listener to receive notification of requested audio events.
 	 */
 	public void addAudioEventListener(AudioEventListener lis) {
-		if (ssa != null)
-			ssa.addAudioEventListener(lis);
+		ssa.addAudioEventListener(lis);
 	}
 
 	/**
@@ -539,9 +542,11 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	 */
 	protected void sendEvent(LinkEvent ev) {
 		log.finer("Sending linkevent to " + listeners.size() + " listeners: " + ev);
-		for (int i = 0; i < listeners.size(); ++i) {
+		// Iterate over a snapshot so listeners can be added or removed
+		// concurrently (including by a listener from inside processEvent).
+		for (LinkEventListener lis : listeners) {
 			try {
-				listeners.get(i).processEvent(ev);
+				lis.processEvent(ev);
 			} catch (Exception ex) {
 				reportException(ex);
 			}
@@ -665,16 +670,23 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	/**
 	 * Add a line of text to the chat window
 	 */
-	public void addChatText(String str) {
-		Document doc = msgPane.getDocument();
-		try {
-			while (str.endsWith("\r") || str.endsWith("\n"))
-				str = str.substring(0, str.length() - 1);
-			doc.insertString(doc.getEndPosition().getOffset() - 1, str + "\n", null);
-			msgPane.setCaretPosition(doc.getEndPosition().getOffset() - 1);
-		} catch (Exception ex) {
-			reportException(ex);
-		}
+	public void addChatText(String text) {
+		String str = text;
+		while (str.endsWith("\r") || str.endsWith("\n"))
+			str = str.substring(0, str.length() - 1);
+		final String line = str;
+		// Called from the network receive thread.
+		runInSwingLater(new Runnable() {
+			public void run() {
+				Document doc = msgPane.getDocument();
+				try {
+					doc.insertString(doc.getEndPosition().getOffset() - 1, line + "\n", null);
+					msgPane.setCaretPosition(doc.getEndPosition().getOffset() - 1);
+				} catch (Exception ex) {
+					reportException(ex);
+				}
+			}
+		});
 		// System.out.println("str: \""+str.trim()+"\"");
 		// msgPane.append(str.replace('\r','\n')+"\n");
 	}
@@ -686,28 +698,43 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	 * already present in the text.
 	 */
 	public void setInfo(String txt) {
-		infoPane.setText(txt.trim().replace('\r', '\n'));
+		final String info = txt.trim().replace('\r', '\n');
+		// Called from the network receive thread.
+		runInSwingLater(new Runnable() {
+			public void run() {
+				infoPane.setText(info);
+			}
+		});
 	}
 
 	/**
 	 * set the indicated label background color based on how. If true, red,
 	 * otherwise the background of {@link #inpan}.
 	 */
-	protected void showActiveIndicator(JLabel ind, boolean how) {
-		ind.setBackground(how ? Color.red : inpan.getBackground());
-		if (how)
-			ind.setToolTipText(ind.getText() + " signal active");
-		else
-			ind.setToolTipText(null);
+	protected void showActiveIndicator(final JLabel ind, final boolean how) {
+		// Called from serial port event and PTT threads.
+		runInSwingLater(new Runnable() {
+			public void run() {
+				ind.setBackground(how ? Color.red : inpan.getBackground());
+				if (how)
+					ind.setToolTipText(ind.getText() + " signal active");
+				else
+					ind.setToolTipText(null);
+			}
+		});
 	}
 
 	/**
 	 * set the indicated label background color based on how. If true, red,
 	 * otherwise the background of {@link #inpan}.
 	 */
-	protected void showBadIndicator(JLabel ind, boolean how, String msg) {
-		ind.setBackground(how ? Color.yellow : inpan.getBackground());
-		ind.setToolTipText(how ? msg : null);
+	protected void showBadIndicator(final JLabel ind, final boolean how, final String msg) {
+		runInSwingLater(new Runnable() {
+			public void run() {
+				ind.setBackground(how ? Color.yellow : inpan.getBackground());
+				ind.setToolTipText(how ? msg : null);
+			}
+		});
 	}
 
 	/**
@@ -794,7 +821,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		throw new IllegalArgumentException("Can't find comm port named " + port);
 	}
 
-	private SerialPort pttCtrlPort;
+	private volatile SerialPort pttCtrlPort;
 
 	/**
 	 * Raise the PTT signal to trigger the transmitter.
@@ -896,6 +923,16 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		}
 	}
 
+	volatile LinkMode lastmode = LinkMode.NONE;
+	volatile TimerTask txcnt;
+	volatile long txtime;
+	private DragGestureRecognizer fdgr;
+	private DragGestureRecognizer sdgr;
+	private DropTarget dt;
+	private DragGestureRecognizer flgr;
+	private JSlider micGainSlider;
+	private ControlRangeModel mcrm;
+
 	/**
 	 * get the mode description string associated with the passed integer state.
 	 * 
@@ -928,15 +965,30 @@ public class Javecho extends JFrame implements ExceptionHandler {
 
 	/**
 	 * Set the mode of display for the audio levels and the other GUI components
-	 * that change between transmit and receive and idle mode.
+	 * that change between transmit and receive and idle mode, and raise or drop
+	 * the PTT to match.
+	 * <p>
+	 * This is called from the network, audio and timer threads as well as from
+	 * ComponentUpdateThread.construct(). The PTT changes (serial I/O plus a
+	 * 750ms settle delay) run on the calling thread, so never call this on the
+	 * EDT; the Swing updates are queued to the EDT with runInSwingLater().
+	 * It is synchronized so that PTT changes from different threads do not
+	 * interleave. The Swing work is queued rather than waited for, because
+	 * waiting on the EDT while holding this lock could deadlock.
 	 * 
 	 * @param which
-	 *            0=idle, 1=recv, 2=xmit
+	 *            the new mode
 	 */
-	public void setMode(LinkMode which) {
+	public synchronized void setMode(final LinkMode which) {
 		if (lastmode == which)
 			return;
 		log.info("Set MODE: " + modeStr(which));
+		if (SwingUtilities.isEventDispatchThread()) {
+			log.log(Level.WARNING, "setMode(" + modeStr(which) + ") called on the EDT, PTT changes will block the UI",
+					new Throwable("setMode on EDT"));
+		}
+
+		// Timers and PTT, done on this (non-EDT) thread.
 		switch (which) {
 		case MODE_IDLE:
 			if (txcnt != null) {
@@ -947,68 +999,77 @@ public class Javecho extends JFrame implements ExceptionHandler {
 				}
 				txcnt = null;
 			}
-			auCard.show(idPan, "none");
-			aupan.setVisible(false);
-			getAction("Trans").setEnabled(!txActive && (ssa != null && ssa.getConnectCount() > 0));
 			dropPtt(pr.getPttControlParms());
 			break;
 		case MODE_RECEIVE:
 			startRxTxTimer();
-			aupan.setVisible(true);
-			txbut.setVisible(false);
-			auCard.show(idPan, "rxtx");
-			getAction("Trans").setEnabled(false);
 			if (pr.isUserMode())
 				dropPtt(pr.getPttControlParms());
 			else
 				raisePtt(pr.getPttControlParms());
 			break;
-
 		// Receiving audio in via VOX trigger
 		case MODE_SYSOPRECEIVE:
 			startRxTxTimer();
-			aupan.setVisible(true);
-			txbut.setVisible(false);
-			auCard.show(idPan, "rxtx");
-			getAction("Trans").setEnabled(false);
 			dropPtt(pr.getPttControlParms());
 			break;
-
 		case MODE_TRANSMIT:
 			startRxTxTimer();
-			aupan.setVisible(true);
-			txbut.setVisible(true);
-			auCard.show(idPan, "rxtx");
-			getAction("Trans").setEnabled(false);
 			raisePtt(pr.getPttControlParms());
 			break;
-
-		// No more Data
+		// receiving VOX audio stream
 		case MODE_SYSOPTRANSMIT:
 			startRxTxTimer();
-			aupan.setVisible(true);
-			txbut.setVisible(true);
-			auCard.show(idPan, "rxtx");
-			getAction("Trans").setEnabled(true);
-			// receiving VOX audio stream
 			raisePtt(pr.getPttControlParms());
 			break;
-
 		// No more Data
 		case MODE_SYSOPIDLE:
-			aupan.setVisible(true);
-			txbut.setVisible(false);
-			auCard.show(idPan, "rxtx");
-			getAction("Trans").setEnabled(true);
-			// receiving VOX audio stream
 			dropPtt(pr.getPttControlParms());
+			break;
+		default:
 			break;
 		}
 		lastmode = which;
 		log.finer("TX control at: " + which);
-		idPan.revalidate();
-		idPan.repaint();
-		txbut.repaint();
+
+		// Display changes, done on the EDT.
+		runInSwingLater(new Runnable() {
+			public void run() {
+				switch (which) {
+				case MODE_IDLE:
+					auCard.show(idPan, "none");
+					aupan.setVisible(false);
+					break;
+				case MODE_RECEIVE:
+				case MODE_SYSOPRECEIVE:
+					aupan.setVisible(true);
+					txbut.setVisible(false);
+					auCard.show(idPan, "rxtx");
+					break;
+				case MODE_TRANSMIT:
+					aupan.setVisible(true);
+					txbut.setVisible(true);
+					auCard.show(idPan, "rxtx");
+					break;
+				case MODE_SYSOPTRANSMIT:
+					aupan.setVisible(true);
+					txbut.setVisible(true);
+					auCard.show(idPan, "rxtx");
+					break;
+				case MODE_SYSOPIDLE:
+					aupan.setVisible(true);
+					txbut.setVisible(false);
+					auCard.show(idPan, "rxtx");
+					break;
+				default:
+					break;
+				}
+				idPan.revalidate();
+				idPan.repaint();
+				txbut.repaint();
+				configureState();
+			}
+		});
 	}
 
 	/**
@@ -1108,8 +1169,6 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	 */
 	public void doControl(String addr, byte[] arr, int sz) {
 		progress("handling control from: " + addr + ", size=" + sz);
-		if (ssa == null)
-			return;
 		StationData sd = StationData.stationForAddress(addr);
 		ssa.heardFrom(addr);
 		RTPacket pk = new RTPacket(arr, sz);
@@ -1228,7 +1287,11 @@ public class Javecho extends JFrame implements ExceptionHandler {
 				if (cons != null) {
 					cons.removeConnectedStation(sd);
 				}
-				conn.setText(addr + " disconnected");
+				runInSwingLater(new Runnable() {
+					public void run() {
+						conn.setText(addr + " disconnected");
+					}
+				});
 			} else {
 				try {
 					ssa.disconnectFrom(addr);
@@ -1236,7 +1299,11 @@ public class Javecho extends JFrame implements ExceptionHandler {
 							ssa.getConnectCount(), sd));
 				} catch (Exception ex) {
 				}
-				conn.setText("Connection Refused to: " + addr);
+				runInSwingLater(new Runnable() {
+					public void run() {
+						conn.setText("Connection Refused to: " + addr);
+					}
+				});
 				// failSound();
 			}
 			progress("Bye packet received");
@@ -1441,9 +1508,9 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		qsoHist = new QSOHistory(this);
 		alarmMgr.almLog = new AlarmLog(this, this);
 		alarmMgr.almEd = new AlarmEditor(this);
-		listeners = new ArrayList<LinkEventListener<?>>();
 		pr = new Parameters(this);
 		pr.loadData();
+		ssa = new ConnectionManager(this, null, pr);
 
 		JPanel content = new JPanel();
 		controls = new JPanel();
@@ -1586,6 +1653,11 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		stTabs.add("Favorites", new JScrollPane(favorites));
 		stTabs.add("Connected", new JScrollPane(stations));
 		stTabs.add("By Location", new JScrollPane(locations));
+		stTabs.addChangeListener(new ChangeListener() {
+			public void stateChanged(ChangeEvent ev) {
+				configureState();
+			}
+		});
 		upk.pack(stTabs).gridx(0).gridy(1).fillboth().weighty(3).gridw(2);
 
 		dt = new DropTarget(favorites, new FavoritesTargetListener());
@@ -1804,23 +1876,40 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		mpk.pack(msgSend).gridx(1).gridy(1);
 		ActionListener msgAct = new ActionListener() {
 			public void actionPerformed(ActionEvent ev) {
-				try {
-					String call = pr.getCallSign();
-					String text = msgText.getText();
-					byte data[] = new byte[7 + call.length() + text.length() + 3];
-					byte[] arr = ("oNDATA" + call + ">" + text).getBytes();
-					System.arraycopy(arr, 0, data, 0, arr.length);
-					data[arr.length] = '\r';
-					data[arr.length + 1] = '\n';
-					data[arr.length + 2] = 0;
-					ssa.sendPacket(data, ConnectionManager.CHAT_TYPE);
-					msgText.setText("");
-					msgText.repaint();
-					msgSend.requestFocus(false);
-					msgText.requestFocus(true);
-				} catch (Exception ex) {
-					reportException(ex);
-				}
+				final String call = pr.getCallSign();
+				final String text = msgText.getText();
+				// Send to all connected stations off the EDT, with the chat
+				// entry disabled until the send completes.
+				new ComponentUpdateThread<Boolean>(new JComponent[] { msgText, msgSend }) {
+					public Boolean construct() {
+						try {
+							byte data[] = new byte[7 + call.length() + text.length() + 3];
+							byte[] arr = ("oNDATA" + call + ">" + text).getBytes();
+							System.arraycopy(arr, 0, data, 0, arr.length);
+							data[arr.length] = '\r';
+							data[arr.length + 1] = '\n';
+							data[arr.length + 2] = 0;
+							ssa.sendPacket(data, ConnectionManager.CHAT_TYPE);
+							return Boolean.TRUE;
+						} catch (Exception ex) {
+							reportException(ex);
+						}
+						return Boolean.FALSE;
+					}
+
+					public void finished() {
+						try {
+							if (Boolean.TRUE.equals(getValue())) {
+								msgText.setText("");
+								msgText.repaint();
+							}
+						} finally {
+							super.finished();
+							msgSend.requestFocus(false);
+							msgText.requestFocus(true);
+						}
+					}
+				}.start();
 			}
 		};
 		msgText.addActionListener(msgAct);
@@ -1879,23 +1968,23 @@ public class Javecho extends JFrame implements ExceptionHandler {
 			public void keyTyped(KeyEvent ev) {
 				// progress("Got keyevent: "+ev );
 				if (ev.getKeyChar() == ' ' && txToggle)
-					setTxMode(!getTxMode());
+					requestTxMode(!getTxMode());
 			}
 
 			public void keyPressed(KeyEvent ev) {
 				// progress("Got keyevent: "+ev );
 				if (ev.getKeyChar() == ' ' && !txToggle)
-					setTxMode(true);
+					requestTxMode(true);
 			}
 
 			public void keyReleased(KeyEvent ev) {
 				// progress("Got keyevent: "+ev );
 				if (ev.getKeyChar() == ' ' && !txToggle)
-					setTxMode(false);
+					requestTxMode(false);
 			}
 		});
 		setFocusable(true);
-		getAction("Info").setEnabled(false);
+		configureState();
 		ActionMap myMap = content.getActionMap();
 		myMap.put(KeyStroke.getKeyStroke(' '), getAction("Trans"));
 		content.setActionMap(myMap);
@@ -1994,11 +2083,9 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		if (alarmMgr.almEd.isDirty() || qsoHist.isDirty())
 			saveFavorites();
 		if (acc != null) {
-			if (ssa != null) {
-				if (ssa.getConnectCount() > 0) {
-					if (pr.isUserMode() == false) {
-						raisePtt(pr.getPttControlParms());
-					}
+			if (ssa.getConnectCount() > 0) {
+				if (pr.isUserMode() == false) {
+					raisePtt(pr.getPttControlParms());
 				}
 			}
 			try {
@@ -2008,13 +2095,11 @@ public class Javecho extends JFrame implements ExceptionHandler {
 					log.log(Level.WARNING, ex.toString(), ex);
 				}
 				try {
-					if (ssa != null) {
-						if (ssa.getConnectCount() > 0) {
-							if (pr.isUserMode() == false) {
-								raisePtt(pr.getPttControlParms());
-							}
-							ssa.disconnectAll();
+					if (ssa.getConnectCount() > 0) {
+						if (pr.isUserMode() == false) {
+							raisePtt(pr.getPttControlParms());
 						}
+						ssa.disconnectAll();
 					}
 				} catch (Exception ex) {
 					log.log(Level.WARNING, ex.toString(), ex);
@@ -2267,7 +2352,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 
 		tree.addTreeSelectionListener(new TreeSelectionListener() {
 			public void valueChanged(TreeSelectionEvent ev) {
-				checkTreeSelection(tree, ev, mod);
+				configureState();
 			}
 		});
 		tree.setCellRenderer(new MyCellRenderer(tree.getCellRenderer()));
@@ -2275,18 +2360,9 @@ public class Javecho extends JFrame implements ExceptionHandler {
 			public void mouseClicked(MouseEvent ev) {
 				if (tree.getSelectionPath() != null) {
 					Object node = tree.getSelectionPath().getLastPathComponent();
-					lastSelTree = tree;
-					if (tree != favorites)
-						favorites.clearSelection();
-					if (tree != stations)
-						stations.clearSelection();
-					if (tree != locations)
-						locations.clearSelection();
 					if (mod.isLeaf(node)) {
 						if (ev.getClickCount() == 2 && ev.isMetaDown() == false) {
-							connectToSelected(tree);
-							getAction("Disc").setEnabled(true);
-							getAction("Conn").setEnabled(isMoreConnections());
+							connectToSelected();
 						}
 					}
 				}
@@ -2734,7 +2810,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	}
 
 	JLabel cursite;
-	String curhost;
+	volatile String curhost;
 
 	/**
 	 * Login to the echolink server to register our call in the list and get
@@ -2818,32 +2894,13 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		return ssa.getConnectCount();
 	}
 
-	private void checkTreeSelection(JTree tree, TreeSelectionEvent ev, TreeModel mod) {
-		// if(ev.isAddedPath() == false)
-		// return;
-		boolean sel = false;
-		Entry ent = null;
-		if (tree.getSelectionPath() != null) {
-			Object node = tree.getSelectionPath().getLastPathComponent();
-			if (mod.isLeaf(node)) {
-				ent = (Entry) node;
-				sel = true;
-			}
-		}
-
-		getAction("Conn").setEnabled(sel && ssa.isConnectedTo(ent.getStation().getIPAddr()) == false);
-		getAction("Disc").setEnabled(isConnected());
-		getAction("Trans").setEnabled(isConnected());
-		getAction("Info").setEnabled(sel);
-	}
-
 	/**
 	 * Handler clas for received audio data available.
 	 */
 	class SysopRecvAvailControl implements Runnable, SerialPortEventListener, LinkEventListener<Object> {
-		SerialPort port;
+		volatile SerialPort port;
 		String rcvSerPort;
-		boolean done;
+		volatile boolean done;
 
 		public void processEvent(LinkEvent<Object> ev) {
 			log.finer("Got LinkEvent: " + ev);
@@ -2872,7 +2929,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		}
 
 		private Object notifyLock = new Object();
-		private boolean isCTS, isDSR, isCD;
+		private volatile boolean isCTS, isDSR, isCD;
 
 		public void serialEvent(SerialPortEvent ev) {
 			log.fine("SerialEvent: " + ev);
@@ -2986,10 +3043,22 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		return ssa.isConnectedTo(sd.getIPAddr());
 	}
 
+	/**
+	 * Get the tree in the tab that the user is looking at.
+	 */
+	private JTree visibleTree() {
+		return (JTree) ((JScrollPane) stTabs.getSelectedComponent()).getViewport().getView();
+	}
+
+	/**
+	 * Get the node that the user sees selected. Each tree keeps its own
+	 * selection, and only the one in the visible tab counts.
+	 * 
+	 * @return the node, or null if nothing is selected in the visible tree
+	 */
 	Object selectedNode() {
-		if (lastSelTree != null && lastSelTree.getSelectionPath() != null)
-			return lastSelTree.getSelectionPath().getLastPathComponent();
-		return null;
+		TreePath path = visibleTree().getSelectionPath();
+		return path == null ? null : path.getLastPathComponent();
 	}
 
 	Entry findEntry(String name) {
@@ -3006,30 +3075,25 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	}
 
 	private void connectToSelected() {
-		connectToSelected(lastSelTree);
+		Object node = selectedNode();
+		if (node instanceof Entry)
+			startConnect(((Entry) node).getStation());
 	}
 
-	private void connectToSelected(JTree tree) {
-		// new Throwable("connectToSelected").printStackTrace();
-		TreePath path = tree.getSelectionPath();
-		if (path == null)
-			return;
-		final Object node = path.getLastPathComponent();
-		new ComponentUpdateThread<Boolean>(getAction("Conn")) {
-			@Override
-			public Boolean construct() {
-				if (node instanceof Entry) {
-					Entry ent = (Entry) node;
-					StationData sd = ent.getStation();
-					return new Boolean(connectTo(sd, false));
-				}
-				return new Boolean(false);
+	/**
+	 * Connect to a station from the EDT. connectTo() waits for the station to
+	 * answer, so it has to be done in a ComponentUpdateThread.
+	 */
+	private void startConnect(final StationData sd) {
+		new ComponentUpdateThread<Void>(getAction("Conn")) {
+			public Void construct() {
+				connectTo(sd, false);
+				return null;
 			}
 
-			@Override
 			public void finished() {
-				Boolean b = getValue();
-				getAction("Conn").setEnabled(!b.booleanValue());
+				super.finished();
+				configureState();
 			}
 		}.start();
 	}
@@ -3060,6 +3124,35 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		return txActive;
 	}
 
+	/** Sequence of TX mode requests made with {@link #requestTxMode(boolean)} */
+	private final AtomicLong txModeRequests = new AtomicLong();
+	private final Object txModeLock = new Object();
+
+	/**
+	 * Change the TX mode from the EDT (key and button handlers). setTxMode()
+	 * raises/drops the PTT and starts/stops the mic, which must not happen on
+	 * the EDT, so it is done in a ComponentUpdateThread. Only the most recent
+	 * request is applied, so a key press and release that run on separate
+	 * threads cannot finish out of order and leave the transmitter keyed.
+	 */
+	void requestTxMode(final boolean how) {
+		final long req = txModeRequests.incrementAndGet();
+		new ComponentUpdateThread<Void>((JComponent) null) {
+			public Void construct() {
+				synchronized (txModeLock) {
+					if (req == txModeRequests.get()) {
+						try {
+							setTxMode(how);
+						} catch (Exception ex) {
+							reportException(ex);
+						}
+					}
+				}
+				return null;
+			}
+		}.start();
+	}
+
 	public void setTxMode(boolean how) {
 		log.fine("set TXMode: " + how);
 		txActive = how;
@@ -3072,9 +3165,9 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		}
 	}
 
-	boolean connected;
+	volatile boolean connected;
 
-	boolean txActive, rxActive;
+	volatile boolean txActive, rxActive;
 	boolean txToggle = true;
 	public static Level PROGRESS_LEVEL = new Level("PROG",
 			((Level.FINE.intValue() - Level.INFO.intValue()) / 2) + Level.INFO.intValue()) {
@@ -3099,9 +3192,9 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		// System.out.println(str);
 	}
 
-	Object bindlock = new Object();
-	boolean areBinding = false;
-	EventPackets ep;
+	final Object bindlock = new Object();
+	volatile boolean areBinding = false;
+	volatile EventPackets ep;
 
 	String logon(final JLabel lab, boolean cancelled[]) {
 		connected = false;
@@ -3213,11 +3306,6 @@ public class Javecho extends JFrame implements ExceptionHandler {
 			}
 		}
 
-		if (ssa == null) {
-			progress("Create ConnectionManager");
-			ssa = new ConnectionManager(this, null, pr);
-		}
-
 		// if( cancelled[0] && !connected ) {
 		// return;
 		// System.exit(1);
@@ -3244,8 +3332,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 						progress("Create packet listener");
 						ep = new EventPackets(Javecho.this, new RtpRtcpHandler() {
 							public void handleData(String ipaddr, byte[] data, int len) {
-								if (ssa != null)
-									ssa.handleData(ipaddr, data, len);
+								ssa.handleData(ipaddr, data, len);
 							}
 
 							public void handleControl(String ipaddr, byte[] data, int len) {
@@ -3376,18 +3463,30 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		return false;
 	}
 
+	/**
+	 * Enable the connection actions based on what is selected, connected and
+	 * active right now. This is the only place that enables or disables them.
+	 * When something changes that affects them, call this instead of changing
+	 * the actions. It can be called from any thread.
+	 */
 	private void configureState() {
-		LabeledToggleAction busy = (LabeledToggleAction) getAction("Busy");
-		getAction("Trans").setEnabled(!busy.isSelected());
-		getAction("Conn").setEnabled(!busy.isSelected());
-		getAction("Disc").setEnabled(!busy.isSelected());
-		getAction("Connect To...").setEnabled(!busy.isSelected());
-		if (!busy.isSelected()) {
-			getAction("Disc").setEnabled(isConnected());
-			getAction("Trans").setEnabled(isConnected());
-			getAction("Conn").setEnabled(isMoreConnections());
-			busy.setEnabled(!actionIsSelected("Trans") && !actionIsSelected("Conn"));
-		}
+		runInSwingLater(new Runnable() {
+			public void run() {
+				Object node = selectedNode();
+				StationData sel = node instanceof Entry ? ((Entry) node).getStation() : null;
+				boolean isBusy = actionIsSelected("Busy");
+				boolean isConn = isConnected();
+				boolean receiving = lastmode == LinkMode.MODE_RECEIVE || lastmode == LinkMode.MODE_SYSOPRECEIVE;
+
+				getAction("Conn").setEnabled(!isBusy && isMoreConnections() && sel != null && sel.getIPAddr() != null
+						&& ssa.getConnectionHost(sel.getIPAddr()) == null);
+				getAction("Connect To...").setEnabled(!isBusy && isMoreConnections());
+				getAction("Disc").setEnabled(isConn);
+				// It must always be possible to stop transmitting.
+				getAction("Trans").setEnabled(txActive || (isConn && !isBusy && !receiving));
+				getAction("Info").setEnabled(sel != null);
+			}
+		});
 	}
 	//
 	// public void setLoginNeeded() {
@@ -3589,6 +3688,11 @@ public class Javecho extends JFrame implements ExceptionHandler {
 						}
 						return null;
 					}
+
+					public void finished() {
+						super.finished();
+						configureState();
+					}
 				}.start();
 			}
 		});
@@ -3600,12 +3704,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 			private static final long serialVersionUID = 1L;
 
 			public void actionPerformed(ActionEvent ev) {
-				try {
-					connectToChoose();
-					getAction("Conn").setEnabled(false);
-				} finally {
-					configureState();
-				}
+				connectToChoose();
 			}
 		});
 
@@ -3644,12 +3743,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 			private static final long serialVersionUID = 1L;
 
 			public void actionPerformed(ActionEvent ev) {
-				try {
-					connectToSelected();
-					getAction("Conn").setEnabled(false);
-				} finally {
-					configureState();
-				}
+				connectToSelected();
 			}
 			// public void setEnabled( boolean how ) {
 			// super.setEnabled(how);
@@ -3664,30 +3758,33 @@ public class Javecho extends JFrame implements ExceptionHandler {
 			private static final long serialVersionUID = 1L;
 
 			public void actionPerformed(ActionEvent ev) {
-				new ComponentUpdateThread(getAction("Disc")) {
-					public Object construct() {
-						progress("Doing disconnect");
-						try {
-							if (ssa.getConnectCount() == 1) {
-								progress("Disconnect from all");
-								ssa.disconnectAll();
-								sendEvent(
-										new LinkEvent(this, false, LinkMode.STATION_DISC_EVENT, ssa.getConnectCount()));
-							} else {
-								progress("Disconnect from ?");
-								disconnectFrom();
-							}
-						} catch (Exception ex) {
-							reportException(ex);
-						} finally {
+				// Choose the stations here on the EDT, then do the network
+				// work for them in the background.
+				final List<Connection> connected = ssa.getConnectedList();
+				final List<Connection> selected = connected.size() > 1 ? selectStationsToDisconnect(connected)
+						: connected;
+				if (selected.isEmpty())
+					return;
+				new ComponentUpdateThread<Void>(getAction("Disc")) {
+					public Void construct() {
+						for (Connection c : selected) {
+							progress("Disconnect from " + c);
 							try {
-								progress("Checking connections");
-								checkConnections();
-							} finally {
-								configureState();
+								// This calls back to disconnectFrom(String), which
+								// sends the event and plays the disconnect sound.
+								ssa.disconnectFrom(c.getAddress());
+							} catch (Exception ex) {
+								reportException(ex);
 							}
 						}
+						progress("Checking connections");
+						checkConnections();
 						return null;
+					}
+
+					public void finished() {
+						super.finished();
+						configureState();
 					}
 				}.start();
 			}
@@ -3781,7 +3878,14 @@ public class Javecho extends JFrame implements ExceptionHandler {
 			private static final long serialVersionUID = 1L;
 
 			public void actionPerformed(ActionEvent ev) {
-				checkExit();
+				// Logoff and disconnects are network I/O; keep them off the
+				// EDT, as the window closing handler does.
+				new ComponentUpdateThread<Object>(Javecho.this) {
+					public Object construct() {
+						checkExit();
+						return null;
+					}
+				}.start();
 			}
 		});
 
@@ -3959,8 +4063,6 @@ public class Javecho extends JFrame implements ExceptionHandler {
 	}
 
 	JFrame helpFrame;
-	private ListListModel<Connection> connModel;
-	private JList<Connection> connList;
 
 	private boolean searchTree(JTree stations, Entry e, TreeModel mod, Object root, TreePath p) {
 		boolean found = false;
@@ -4086,7 +4188,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 						acc.setup(s);
 						try {
 							logonSock = null;
-							acc.sendLogon(ssa == null ? false : ssa.isConnected(), false);
+							acc.sendLogon(ssa.isConnected(), false);
 							// if( logonSock.isClosed() ) {
 							// throw new IllegalStateException("socket closed:
 							// "+logonSock );
@@ -4164,6 +4266,9 @@ public class Javecho extends JFrame implements ExceptionHandler {
 									stsumm.refresh();
 							}
 						}.start();
+						// Loading the new list cleared any selection in it.
+						selectConnectedStation(false);
+						configureState();
 						if (stinfo != null) {
 							stinfo.setText(staList.size() + " stations on " + site + " (" + connPercent(staList)
 									+ "% are busy)");
@@ -4240,16 +4345,17 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		t2.addActionListener(lis);
 		// t3.addActionListener(lis);
 		int idx = JOptionPane.showConfirmDialog(Javecho.this, p, "Connect To...", JOptionPane.OK_CANCEL_OPTION);
-		if (idx == JOptionPane.CANCEL_OPTION)
+		if (idx != JOptionPane.OK_OPTION)
 			return;
-		if (t1.isSelected()) {
-			String cs = call.getText();
-			Entry e = findEntry(cs);
-			connectTo(e.getStation(), false);
-		} else if (t2.isSelected()) {
-			String nd = num.getText();
-			Entry e = findEntry(nd);
-			connectTo(e.getStation(), false);
+		String name = (t1.isSelected() ? call : num).getText().trim().toUpperCase();
+		if (name.length() == 0)
+			return;
+		Entry e = findEntry(name);
+		if (e == null) {
+			JOptionPane.showMessageDialog(Javecho.this, "\"" + name + "\" is not in the station list",
+					"Can't Find Station", JOptionPane.ERROR_MESSAGE);
+		} else {
+			startConnect(e.getStation());
 			// } else if( t3.isSelected() ) {
 			// String addr = ip.getText();
 			// StationData st = StationData.dataFor( addr, addr, addr, addr );
@@ -4449,7 +4555,11 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		}
 	}
 
+	/**
+	 * Called whenever a connection is added or removed.
+	 */
 	void checkConnections() {
+		configureState();
 		// new Throwable("Check Connections: "+ssa.getConnectCount()
 		// ).printStackTrace();
 		if (!ssa.isConnected()) {
@@ -4459,8 +4569,8 @@ public class Javecho extends JFrame implements ExceptionHandler {
 					conn.setText("");
 					infoPane.setText("");
 					ipaddr.setText("");
-					getAction("Trans").setEnabled(false);
-					setTxMode(false);
+					// Drops the PTT and stops the mic, off the EDT.
+					requestTxMode(false);
 				}
 
 				public Void construct() {
@@ -4473,6 +4583,62 @@ public class Javecho extends JFrame implements ExceptionHandler {
 				}
 			}.start();
 		}
+	}
+
+	/**
+	 * Show that the station is connected, and allow it to be disconnected. Must
+	 * be called on the EDT.
+	 */
+	private void showConnected(StationData sd) {
+		conn.setText("Connected to: " + sd.getCall() + " " + sd.getLocation());
+		selectConnectedStation(true);
+		configureState();
+	}
+
+	/**
+	 * If nothing is selected in the visible tree, select a connected station.
+	 * Connections that the user did not start from a tree, such as one from a
+	 * station that calls us, have no selection otherwise. Must be called on the
+	 * EDT.
+	 * 
+	 * @param changeTab
+	 *            true to change to a tab that has the station, if the visible one
+	 *            does not
+	 */
+	private void selectConnectedStation(boolean changeTab) {
+		if (selectedNode() != null)
+			return;
+		JTree visible = visibleTree();
+		for (Connection c : ssa.getConnectedList()) {
+			if (visible == favorites && selectStation(favorites, frmod, c.getName()))
+				return;
+			if (visible == stations && selectStation(stations, trmod, c.getName()))
+				return;
+			if (changeTab) {
+				// The tab order is favorites, then stations
+				if (selectStation(favorites, frmod, c.getName())) {
+					stTabs.setSelectedIndex(0);
+					return;
+				}
+				if (selectStation(stations, trmod, c.getName())) {
+					stTabs.setSelectedIndex(1);
+					return;
+				}
+			}
+		}
+	}
+
+	/**
+	 * Select the station in the tree
+	 * 
+	 * @return false if it is not in the tree
+	 */
+	private boolean selectStation(JTree tree, MyModel mod, String call) {
+		Entry e = mod.findStation(call);
+		if (e == null)
+			return false;
+		tree.clearSelection();
+		return searchTree(tree, e, mod, mod.getRoot(), new TreePath(mod.getRoot()));
 	}
 
 	boolean connectTo(final StationData sd, final boolean connectFrom) {
@@ -4507,9 +4673,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 							progress((connectFrom ? "Connection From" : "Connecting to: ") + sd.getCall() + " "
 									+ sd.getLocation());
 
-							conn.setText("Connected to: " + sd.getCall() + " " + sd.getLocation());
-							getAction("Trans").setEnabled(true);
-							getAction("Disc").setEnabled(true);
+							showConnected(sd);
 						}
 					});
 					if (cons != null)
@@ -4533,9 +4697,7 @@ public class Javecho extends JFrame implements ExceptionHandler {
 								conn.setText((connectFrom ? "Can't answer Connect From " : "Connection refused to ")
 										+ sd.getCall() + " " + sd.getLocation());
 								conn.repaint();
-								getAction("Conn").setEnabled(true);
-								getAction("Trans").setEnabled(false);
-								getAction("Disc").setEnabled(false);
+								configureState();
 							}
 						});
 						// if(cons != null )
@@ -4560,7 +4722,6 @@ public class Javecho extends JFrame implements ExceptionHandler {
 				last.setText("");
 				conn.repaint();
 				ipaddr.setText(sd.getIPAddr() + ":" + sd.getDataPort() + "/" + sd.getControlPort());
-				getAction("Trans").setEnabled(!txActive);
 			}
 
 			@Override
@@ -4616,6 +4777,19 @@ public class Javecho extends JFrame implements ExceptionHandler {
 					saveFavorites();
 					// ipaddr.setText( (String)val );
 					ipaddr.setText(val + ":" + sd.getDataPort() + "/" + sd.getControlPort());
+					if (connectFrom && ssa.getConnectionHost(sd.getIPAddr()) != null) {
+						// The packet that started this connection is the proof
+						// that the station is there. The control port thread is
+						// waiting in connectTo(), so it can't deliver another
+						// one to the listener.
+						removeLinkEventListener(l);
+						ssa.heardFrom(sd.getIPAddr());
+						showConnected(sd);
+						synchronized (lock) {
+							connected[0] = true;
+							lock.notify();
+						}
+					}
 					log.info("Checking connections");
 					checkConnections();
 					log.info("Sending connect event");
@@ -4634,7 +4808,8 @@ public class Javecho extends JFrame implements ExceptionHandler {
 
 		synchronized (lock) {
 			try {
-				lock.wait(pr.getConnectAttemptTimeout() * 1000);
+				if (!connected[0] && !refused[0])
+					lock.wait(pr.getConnectAttemptTimeout() * 1000);
 			} catch (Exception ex) {
 				reportException(ex);
 			}
@@ -4667,13 +4842,16 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		return connected[0];
 	}
 
-	public void disconnectFrom() throws IOException {
-		if (isConnected() == false)
-			return;
-		List<Connection> v = ssa.getConnectedList();
+	/**
+	 * Ask the user which of the connected stations to disconnect. This shows a
+	 * modal dialog, so it must be called on the EDT.
+	 * 
+	 * @return the selected stations, empty if cancelled or none were selected
+	 */
+	private List<Connection> selectStationsToDisconnect(List<Connection> connected) {
 		final JDialog d = new JDialog(this, "Select Stations to Disconnect", true);
 		JPanel p = new JPanel();
-		connList = new JList<Connection>(connModel = new ListListModel<Connection>(v));
+		JList<Connection> connList = new JList<Connection>(new ListListModel<Connection>(connected));
 		Packer pk = new Packer(p);
 		pk.pack(new JScrollPane(connList)).fillboth();
 		connList.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION);
@@ -4682,22 +4860,17 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		pk.pack(p).gridx(0).gridy(0).fillx().gridw(2);
 		pk.pack(new JSeparator()).gridx(0).gridy(1).fillx().gridw(2);
 		final JButton okay = new JButton("Okay"), cancel = new JButton("Cancel");
-		final boolean cancelled[] = new boolean[1];
+		// Only Okay accepts; Cancel and closing the window do not.
+		final boolean accepted[] = new boolean[1];
 		okay.addActionListener(new ActionListener() {
 			public void actionPerformed(ActionEvent ev) {
-				cancelled[0] = false;
+				accepted[0] = true;
 				d.setVisible(false);
 			}
 		});
 		cancel.addActionListener(new ActionListener() {
 			public void actionPerformed(ActionEvent ev) {
-				cancelled[0] = true;
 				d.setVisible(false);
-			}
-		});
-		d.addWindowListener(new WindowAdapter() {
-			public void windowClosing(WindowEvent ev) {
-				cancelled[0] = true;
 			}
 		});
 		pk.pack(okay).gridx(0).gridy(2).west();
@@ -4705,14 +4878,10 @@ public class Javecho extends JFrame implements ExceptionHandler {
 		d.pack();
 		d.setLocationRelativeTo(this);
 		d.setVisible(true);
-		if (cancelled[0])
-			return;
-		int[] arr = connList.getSelectedIndices();
-		for (int i = 0; i < arr.length; ++i) {
-			Connection conn = v.get(arr[i]);
-			disconnectFrom(conn.getAddress());
-		}
-		checkConnections();
+		d.dispose();
+		if (!accepted[0])
+			return new ArrayList<Connection>();
+		return connList.getSelectedValuesList();
 	}
 
 	public void showCountry(String country) {
@@ -4815,8 +4984,6 @@ public class Javecho extends JFrame implements ExceptionHandler {
 
 	public String getCurrentInfo() {
 		String info = pr.getInfoText();
-		if (ssa == null)
-			return "not connected";
 		if (ssa.getConnectCount() > 1) {
 			info = "Station " + pr.getCallSign() + "\r\r";
 			List<Connection> v = ssa.getConnectedList();
@@ -5037,27 +5204,38 @@ public class Javecho extends JFrame implements ExceptionHandler {
 						}
 					}
 					NodeList rl = null;
+					// If there is such a Region #, check for an existing region NodeList
 					if (r >= 0 && r < rlv.size()) {
 						log.log(Level.FINE, "rlv has {0} items, getting {1}", new Object[] { rlv.size(), r });
 						rl = rlv.get(r);
 					}
+					
+					// No existing list, create one for this region
 					if (rl == null) {
 						rl = new NodeList("Region " + r, new ArrayList<Object>());
 						cl.list.add(rl);
+						// Provide a region to list map entry
 						ct.put("" + r, rl);
-						if (r < rlv.size())
+						if (r < rlv.size()) {
+							// replace the null item with the actual list
 							rlv.set(r, rl);
-						else {
+						} else {
+							// Fill out the list with null lists until the slot we need
 							while (r >= rlv.size()) {
 								rlv.add(null);
 							}
+							// Now put the new list into its slot
 							rlv.set(r, rl);
 						}
 					}
+					// replace the cl reference with the sublist for the NA region
+					// so that the add happens to the right list.
 					cl = rl;
 				}
+				// add the station to the list for continent or region
 				cl.list.add(e);
 			}
+			// Now sort the lists with everything in now.
 			for (NodeList nl : ct.values()) {
 				log.finer("sorting: " + nl.name + "...");
 				Collections.sort(nl.list, new Comparator<Object>() {
@@ -5080,17 +5258,20 @@ public class Javecho extends JFrame implements ExceptionHandler {
 				});
 				log.finer("done");
 			}
-//			Iterator<Object> ii = root.list.iterator();
-//			ArrayList<NodeList> rmv = new ArrayList<NodeList>();
-//			while (ii.hasNext()) {
-//				NodeList ln = (NodeList) ii.next();
-//				if (ln.list.size() == 0)
-//					rmv.add(ln);
-//			}
-//			Iterator<NodeList> nii = rmv.iterator();
-//			while (nii.hasNext()) {
-//				root.list.remove(nii.next());
-//			}
+
+			ArrayList<NodeList> rmv = new ArrayList<NodeList>();
+			
+			// Remove any region/list with no stations.
+			// Create the list of nodes to remove
+			for( Object nn :  root.list ) {
+				NodeList ln = (NodeList)nn;
+				if (ln.list.size() == 0)
+					rmv.add(ln);
+			}
+			for( NodeList n : rmv ) {
+				root.list.remove( n );
+			}
+
 			log.finer("Sorting completed....");
 		}
 

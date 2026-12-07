@@ -31,7 +31,7 @@ public class ServerAccess {
 	}
 
 	private StationData station;
-	private Vector<Entry> listHead;
+	private volatile Vector<Entry> listHead;
 	private volatile boolean switchServer = true;
 
 	public Vector<Entry> getList(List<String> servers, String use, String[] sites, Socket last) throws IOException {
@@ -87,7 +87,7 @@ public class ServerAccess {
 		throw ioex;
 	}
 
-	private String curInfo;
+	private volatile String curInfo;
 
 	/**
 	 * Update our logon status with the indicated message and busy status of

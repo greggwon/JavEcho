@@ -28,7 +28,7 @@ import net.jini.id.*;
 public class EcholinkServerImpl extends PersistentJiniService implements EcholinkServer {
 	ServerSocket sock;
 	int port = 5200;
-	boolean done;
+	volatile boolean done;
 	JButton add, remove, edit, approve, reject, apprrej, rej, pendrej, rmvrej;
 	JList lst, plst,rlst;
 	JFrame frm;

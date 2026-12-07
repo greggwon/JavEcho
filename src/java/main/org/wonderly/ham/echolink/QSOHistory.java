@@ -15,7 +15,7 @@ public class QSOHistory extends JDialog {
 	JList<HistoryEntry> list;
 	ListListModel<HistoryEntry>mod;
 	JFrame par;
-	boolean dirty;
+	volatile boolean dirty;
 	
 	public boolean isDirty() {
 		return dirty;

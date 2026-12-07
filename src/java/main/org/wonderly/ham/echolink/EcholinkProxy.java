@@ -7,7 +7,7 @@ import java.util.logging.*;
 
 public class EcholinkProxy implements RtpRtcpHandler {
 	private ServerSocket srv;
-	private boolean done;
+	private volatile boolean done;
 	private Logger log = Logger.getLogger( getClass().getName() );
 	private DatagramSocket dsc, dsd;
 	private Hashtable<String,Vector<EcholinkNode>> toNodes;

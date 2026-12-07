@@ -10,10 +10,10 @@ import java.util.logging.*;
  */
 public class EventPackets {
 	private Javecho je;
-	private DatagramSocket dg5198, dg5199;
+	private volatile DatagramSocket dg5198, dg5199;
 	private File dir;
 	private Parameters prm;
-	private boolean setup;
+	private volatile boolean setup;
 	private int data, control;
 	private RtpRtcpHandler rh;
 	private static Logger log = Logger.getLogger(
@@ -227,9 +227,15 @@ public class EventPackets {
 			arr, 0, arr.length, addr ) );
 	}
 	
+	/**
+	 *  Send chat or station info text.  This has to leave from the
+	 *  data port (5198), not the control port, because the other end
+	 *  sends its text and audio to that port.  Sending from it lets
+	 *  a NAT router pass the replies before we have sent any audio.
+	 */
 	public void sendChatData( byte arr[],
 			InetSocketAddress addr ) throws IOException {
-		sendDataPacket( new DatagramPacket(
+		sendVoicePacket( new DatagramPacket(
 			arr, 0, arr.length, addr ) );
 	}
 	

@@ -8,6 +8,7 @@ import java.awt.event.*;
 import java.util.logging.*;
 
 import org.wonderly.awt.*;
+import org.wonderly.swing.ComponentUpdateThread;
 import org.wonderly.ham.echolink.LinkEvent.LinkMode;
 
 /**
@@ -22,21 +23,37 @@ public class AudioLevel extends JPanel {
 	Javecho je;
 	Logger log = Logger.getLogger( getClass().getName() );
 
-	public void setVox( boolean how ) {
+	/**
+	 *  Switch VOX receive on or off.  Called from menu handlers on the
+	 *  EDT, so the PTT and mic changes are done in a ComponentUpdateThread
+	 *  and the card switch is done back on the EDT in finished().
+	 */
+	public void setVox( final boolean how ) {
 		log.info("Vox receive: "+how );
-		try {
-			if(how) {
-				je.setMode(LinkMode.MODE_SYSOPRECEIVE);
-				if( je.ssa != null ) je.ssa.voxTransmit();
-			} else {
-				if( je.ssa != null ) je.ssa.receive();
-				je.setMode(LinkMode.MODE_SYSOPIDLE);
+		new ComponentUpdateThread<Void>( (JComponent)null ) {
+			public Void construct() {
+				try {
+					if(how) {
+						je.setMode(LinkMode.MODE_SYSOPRECEIVE);
+						je.ssa.voxTransmit();
+					} else {
+						je.ssa.receive();
+						je.setMode(LinkMode.MODE_SYSOPIDLE);
+					}
+				} catch( Exception ex ) {
+					log.log( Level.SEVERE, ex.toString(), ex );
+				}
+				return null;
 			}
-		} catch( Exception ex ) {
-			log.log( Level.SEVERE, ex.toString(), ex );
-		}
-		cards.show( cardp, how ? "vox" : "blank" );
-		cardp.repaint();
+			public void finished() {
+				try {
+					cards.show( cardp, how ? "vox" : "blank" );
+					cardp.repaint();
+				} finally {
+					super.finished();
+				}
+			}
+		}.start();
 	}
 
 	JLabel volVal;
